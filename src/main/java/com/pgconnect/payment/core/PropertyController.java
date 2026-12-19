@@ -70,7 +70,7 @@ public class PropertyController {
         return jdbc.queryForList(sql.toString(),params.toArray());
     }
     @GetMapping("/properties/{id}")
-    public Map<String,Object> detail(@PathVariable UUID id) {
+    public Map<String,Object> detail(@PathVariable UUID id, @AuthenticationPrincipal UUID user) {
         List<Map<String,Object>> properties=jdbc.queryForList(
                 "SELECT id,name,description,address,area,city FROM properties WHERE id=? AND active",id);
         if (properties.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Property not found");
@@ -87,6 +87,17 @@ public class PropertyController {
                   (SELECT 1 FROM bookings bk WHERE bk.bed_id=b.id AND bk.status='APPROVED')
                 ORDER BY r.name,b.label
                 """,id));
+        property.put("requestedBedIds",user == null ? List.of() : jdbc.queryForList("""
+                SELECT bk.bed_id FROM bookings bk JOIN beds b ON b.id=bk.bed_id
+                JOIN rooms r ON r.id=b.room_id
+                WHERE r.property_id=? AND bk.tenant_user_id=? AND bk.status='PENDING'
+                """,UUID.class,id,user));
+        property.put("activeBookings",user == null ? List.of() : jdbc.queryForList("""
+                SELECT bk.id,bk.status,b.id AS "bedId",b.label AS "bedLabel",r.name AS "roomName"
+                FROM bookings bk JOIN beds b ON b.id=bk.bed_id JOIN rooms r ON r.id=b.room_id
+                WHERE r.property_id=? AND bk.tenant_user_id=? AND bk.status IN ('PENDING','APPROVED')
+                ORDER BY bk.created_at,bk.id
+                """,id,user));
         property.put("photos",jdbc.queryForList("""
                 SELECT id,position,(position=0) AS cover FROM property_photos WHERE property_id=? ORDER BY position
                 """,id));

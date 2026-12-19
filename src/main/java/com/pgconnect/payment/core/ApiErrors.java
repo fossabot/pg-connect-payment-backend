@@ -10,6 +10,13 @@ import java.util.NoSuchElementException;
 
 @RestControllerAdvice
 public class ApiErrors {
+    @ExceptionHandler(BookingController.ActiveBookingConflict.class)
+    ProblemDetail activeBookingConflict(BookingController.ActiveBookingConflict ex) {
+        ProblemDetail problem=ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,ex.getMessage());
+        problem.setProperty("code","ACTIVE_BOOKING_EXISTS");
+        return problem;
+    }
+
     @ExceptionHandler(DataIntegrityViolationException.class)
     ProblemDetail conflict(DataIntegrityViolationException ex) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, "The request conflicts with existing data");

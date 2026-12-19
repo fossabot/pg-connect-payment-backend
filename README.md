@@ -21,7 +21,12 @@ these endpoints; other screens and production integrations remain incomplete.
 
 Owner approval is required before property management. Booking requests are
 pending until the owner approves them; approval rejects other pending requests
-for the same bed. Approved bookings represent occupancy until completed.
+for the same bed. A customer may have only one pending or approved booking
+per property, including across different rooms; other properties are independent.
+Cancellation, rejection or completion releases the restriction once no other
+active booking remains. Existing duplicate requests are not changed automatically;
+resolve them before approving another request for that customer and property.
+Approved bookings represent occupancy until completed.
 
 ## Local setup
 
@@ -34,6 +39,14 @@ never in source code or a mobile app. Prefer a minimally scoped restricted key.
 Run locally with `SPRING_PROFILES_ACTIVE=dev mvn spring-boot:run`. **The dev
 profile returns OTP codes in API responses and must never be enabled in a
 deployed or publicly accessible environment.** It does not send SMS.
+
+The `dev` profile also seeds four fictional Bengaluru PG listings, their
+rooms, beds and amenities, plus demo owner and resident accounts with sample
+bookings, a saved stay and an invoice. The seed data is idempotent and is not
+loaded by other profiles. In the Flutter app, sign in with `+15555550102` to
+see the populated customer screens, or `+15555550101` to see owner screens.
+Use the development OTP returned by the backend for either account; any other
+phone number can be used to explore as a new customer.
 
 ## Firebase phone authentication
 
@@ -106,7 +119,12 @@ verified Firebase ID token.
    `PUT /owner/beds/{id}` (`label`, `active`). Inactive inventory is hidden
    from discovery; existing approved occupancies remain recorded.
 4. Customers can search `GET /properties?query=Chennai&offset=0` and view
-   `GET /properties/{id}`. Request an available bed using
+   `GET /properties/{id}`. Property details include `requestedBedIds` for the
+   authenticated user's pending requests, and `activeBookings` contains their
+   pending and approved bookings with room and bed labels (both are empty for
+   anonymous visitors). Requests that violate the one-bed-per-property rule
+   return HTTP 409 with code `ACTIVE_BOOKING_EXISTS`.
+   Request an available bed using
    `POST /customer/bookings` with `{"bedId":"<uuid>"}`. Owners list
    `/owner/bookings` and approve, reject or complete through
    `POST /owner/bookings/{id}/{approve|reject|complete}`. Customers list

@@ -13,12 +13,16 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -33,6 +37,7 @@ class CoreApiIntegrationTest {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate jdbc;
+    @Autowired BookingController bookingController;
 
     private JsonNode postJson(String path,String token,Object body,int status) throws Exception {
         var request=post(path).contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(body));
@@ -84,9 +89,21 @@ class CoreApiIntegrationTest {
                 .contentType(MediaType.APPLICATION_JSON).content("{\"label\":\"B\",\"active\":true}"))
                 .andExpect(status().isForbidden());
         JsonNode first=postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bedId),200);
+        mvc.perform(get("/api/v1/properties/"+propertyId).header("Authorization","Bearer "+tenantToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.requestedBedIds[0]").value(bedId));
+        mvc.perform(get("/api/v1/properties/"+propertyId).header("Authorization","Bearer "+otherToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.requestedBedIds.length()").value(0));
+        mvc.perform(get("/api/v1/properties/"+propertyId))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.requestedBedIds.length()").value(0));
         JsonNode second=postJson("/api/v1/customer/bookings",otherToken,Map.of("bedId",bedId),200);
+        postJson("/api/v1/customer/bookings/"+second.get("id").asText()+"/cancel",otherToken,Map.of(),200);
+        mvc.perform(get("/api/v1/properties/"+propertyId).header("Authorization","Bearer "+otherToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.requestedBedIds.length()").value(0));
+        second=postJson("/api/v1/customer/bookings",otherToken,Map.of("bedId",bedId),200);
         postJson("/api/v1/owner/bookings/"+first.get("id").asText()+"/approve",ownerToken,Map.of(),200);
         assertEquals("REJECTED",jdbc.queryForObject("SELECT status FROM bookings WHERE id=?",String.class,UUID.fromString(second.get("id").asText())));
+        mvc.perform(get("/api/v1/properties/"+propertyId).header("Authorization","Bearer "+otherToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.requestedBedIds.length()").value(0));
         postJson("/api/v1/customer/bookings",otherToken,Map.of("bedId",bedId),409);
         JsonNode invoice=postJson("/api/v1/owner/invoices",ownerToken,Map.of("bookingId",first.get("id").asText(),"amount","8000.50","dueDate","2026-12-01"),200);
         mvc.perform(get("/api/v1/customer/rent/payments/active").param("invoiceId",invoice.get("id").asText())
@@ -118,6 +135,97 @@ class CoreApiIntegrationTest {
         postJson("/api/v1/auth/logout",tenantToken,Map.of(),200);
         mvc.perform(get("/api/v1/me").header("Authorization","Bearer "+tenantToken)).andExpect(status().isUnauthorized());
     }
+    @Test
+    void oneActiveBookingPerCustomerAndProperty() throws Exception {
+        JsonNode owner=signIn("+919000000010"), tenant=signIn("+919000000011"), other=signIn("+919000000012");
+        String ownerToken=owner.get("accessToken").asText(), tenantToken=tenant.get("accessToken").asText(),
+                otherToken=other.get("accessToken").asText();
+        jdbc.update("INSERT INTO owner_profiles(id,user_id,display_name) VALUES (?,?,?)",
+                UUID.randomUUID(),UUID.fromString(owner.get("userId").asText()),"Owner");
+        Map<String,Object> details=Map.of("name","First PG","description","","address","Address",
+                "area","OMR","city","Chennai","active",true);
+        String property=postJson("/api/v1/owner/properties",ownerToken,details,200).get("id").asText();
+        String otherProperty=postJson("/api/v1/owner/properties",ownerToken,details,200).get("id").asText();
+        String room=postJson("/api/v1/owner/properties/"+property+"/rooms",ownerToken,
+                Map.of("name","101","monthlyRent","8000"),200).get("id").asText();
+        String room2=postJson("/api/v1/owner/properties/"+property+"/rooms",ownerToken,
+                Map.of("name","102","monthlyRent","9000"),200).get("id").asText();
+        String otherRoom=postJson("/api/v1/owner/properties/"+otherProperty+"/rooms",ownerToken,
+                Map.of("name","101","monthlyRent","8000"),200).get("id").asText();
+        String bed=postJson("/api/v1/owner/rooms/"+room+"/beds",ownerToken,Map.of("label","A"),200).get("id").asText();
+        String bed2=postJson("/api/v1/owner/rooms/"+room2+"/beds",ownerToken,Map.of("label","B"),200).get("id").asText();
+        String otherBed=postJson("/api/v1/owner/rooms/"+otherRoom+"/beds",ownerToken,Map.of("label","C"),200).get("id").asText();
+        String first=postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed),200).get("id").asText();
+        mvc.perform(get("/api/v1/properties/"+property).header("Authorization","Bearer "+tenantToken))
+                .andExpect(jsonPath("$.activeBookings[0].status").value("PENDING"))
+                .andExpect(jsonPath("$.activeBookings[0].bedId").value(bed));
+        mvc.perform(get("/api/v1/properties/"+property).header("Authorization","Bearer "+otherToken))
+                .andExpect(jsonPath("$.activeBookings.length()").value(0));
+        mvc.perform(get("/api/v1/properties/"+property))
+                .andExpect(jsonPath("$.activeBookings.length()").value(0));
+        assertEquals("ACTIVE_BOOKING_EXISTS",postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed2),409).get("code").asText());
+        postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed),409);
+        postJson("/api/v1/customer/bookings",otherToken,Map.of("bedId",bed),200);
+        postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",otherBed),200);
+        postJson("/api/v1/customer/bookings/"+first+"/cancel",tenantToken,Map.of(),200);
+        String rejected=postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed2),200).get("id").asText();
+        postJson("/api/v1/owner/bookings/"+rejected+"/reject",ownerToken,Map.of(),200);
+        first=postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed),200).get("id").asText();
+        postJson("/api/v1/owner/bookings/"+first+"/approve",ownerToken,Map.of(),200);
+        mvc.perform(get("/api/v1/properties/"+property).header("Authorization","Bearer "+tenantToken))
+                .andExpect(jsonPath("$.activeBookings[0].status").value("APPROVED"))
+                .andExpect(jsonPath("$.requestedBedIds.length()").value(0));
+        postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed2),409);
+        postJson("/api/v1/owner/bookings/"+first+"/complete",ownerToken,Map.of(),200);
+        String next=postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed2),200).get("id").asText();
+        UUID duplicate=UUID.randomUUID();
+        jdbc.update("INSERT INTO bookings(id,tenant_user_id,bed_id) VALUES (?,?,?)",
+                duplicate,UUID.fromString(tenant.get("userId").asText()),UUID.fromString(bed));
+        assertEquals("ACTIVE_BOOKING_EXISTS",postJson("/api/v1/owner/bookings/"+next+"/approve",ownerToken,Map.of(),409).get("code").asText());
+        assertEquals("PENDING",jdbc.queryForObject("SELECT status FROM bookings WHERE id=?",String.class,duplicate));
+        postJson("/api/v1/customer/bookings/"+duplicate+"/cancel",tenantToken,Map.of(),200);
+        postJson("/api/v1/owner/bookings/"+next+"/approve",ownerToken,Map.of(),200);
+    }
+
+    @Test
+    @Transactional(propagation=Propagation.NOT_SUPPORTED)
+    void concurrentRequestsForDifferentBedsAllowOnlyOne() throws Exception {
+        UUID ownerUser=UUID.randomUUID(), tenant=UUID.randomUUID(), owner=UUID.randomUUID(),
+                property=UUID.randomUUID(), room=UUID.randomUUID(), firstBed=UUID.randomUUID(), secondBed=UUID.randomUUID();
+        var executor=Executors.newFixedThreadPool(2);
+        try {
+            jdbc.update("INSERT INTO users(id,full_name) VALUES (?,?),(?,?)",ownerUser,"Owner",tenant,"Tenant");
+            jdbc.update("INSERT INTO owner_profiles(id,user_id,display_name) VALUES (?,?,?)",owner,ownerUser,"Owner");
+            jdbc.update("INSERT INTO properties(id,owner_id,name,address,area,city) VALUES (?,?,?,?,?,?)",
+                    property,owner,"PG","Address","Area","City");
+            jdbc.update("INSERT INTO rooms(id,property_id,name,monthly_rent) VALUES (?,?,?,?)",room,property,"Room",1000);
+            jdbc.update("INSERT INTO beds(id,room_id,label) VALUES (?,?,?),(?,?,?)",firstBed,room,"A",secondBed,room,"B");
+            var start=new CountDownLatch(1);
+            var futures=List.of(firstBed,secondBed).stream().map(bed -> executor.submit(() -> {
+                start.await();
+                try {
+                    bookingController.request(tenant,new BookingController.BookingRequest(bed));
+                    return "CREATED";
+                } catch (BookingController.ActiveBookingConflict conflict) {
+                    return "CONFLICT";
+                }
+            })).toList();
+            start.countDown();
+            var outcomes=List.of(futures.get(0).get(10,TimeUnit.SECONDS),futures.get(1).get(10,TimeUnit.SECONDS));
+            assertEquals(1,outcomes.stream().filter("CREATED"::equals).count());
+            assertEquals(1,outcomes.stream().filter("CONFLICT"::equals).count());
+            assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM bookings WHERE tenant_user_id=?",Integer.class,tenant));
+        } finally {
+            executor.shutdownNow();
+            jdbc.update("DELETE FROM bookings WHERE tenant_user_id=?",tenant);
+            jdbc.update("DELETE FROM beds WHERE room_id=?",room);
+            jdbc.update("DELETE FROM rooms WHERE id=?",room);
+            jdbc.update("DELETE FROM properties WHERE id=?",property);
+            jdbc.update("DELETE FROM owner_profiles WHERE id=?",owner);
+            jdbc.update("DELETE FROM users WHERE id IN (?,?)",ownerUser,tenant);
+        }
+    }
+
     @Test
     void otpIsSingleUseAndRejectsBadCodes() throws Exception {
         String phone="+919000000005";

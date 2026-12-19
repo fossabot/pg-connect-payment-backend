@@ -21,14 +21,39 @@ public class BookingController {
     private final Access access;
     public BookingController(JdbcTemplate jdbc,Access access) { this.jdbc=jdbc; this.access=access; }
     public record BookingRequest(@NotNull UUID bedId) {}
+    private record BedTarget(UUID bedId, UUID propertyId) {}
+    private record ApprovalTarget(UUID bedId, UUID propertyId, UUID tenantId) {}
+    static class ActiveBookingConflict extends RuntimeException {
+        ActiveBookingConflict(String message) { super(message); }
+    }
+
+    private void lockCustomer(UUID user) {
+        jdbc.queryForObject("SELECT id FROM users WHERE id=? FOR UPDATE",UUID.class,user);
+    }
+
+    private boolean hasOtherActiveBooking(UUID user,UUID propertyId,UUID excludedBooking) {
+        String exclude = excludedBooking == null ? "" : " AND bk.id<>?";
+        String sql="""
+                SELECT EXISTS(SELECT 1 FROM bookings bk JOIN beds b ON b.id=bk.bed_id
+                  JOIN rooms r ON r.id=b.room_id
+                  WHERE bk.tenant_user_id=? AND r.property_id=? AND bk.status IN ('PENDING','APPROVED')
+                """+exclude+")";
+        return Boolean.TRUE.equals(excludedBooking == null
+                ? jdbc.queryForObject(sql,Boolean.class,user,propertyId)
+                : jdbc.queryForObject(sql,Boolean.class,user,propertyId,excludedBooking));
+    }
+
     @PostMapping("/customer/bookings")
     @Transactional
     public Map<String,Object> request(@AuthenticationPrincipal UUID user,@Valid @RequestBody BookingRequest body) {
-        List<UUID> beds=jdbc.query("""
-                SELECT b.id FROM beds b JOIN rooms r ON r.id=b.room_id JOIN properties p ON p.id=r.property_id
+        lockCustomer(user);
+        List<BedTarget> beds=jdbc.query("""
+                SELECT b.id,r.property_id FROM beds b JOIN rooms r ON r.id=b.room_id JOIN properties p ON p.id=r.property_id
                 WHERE b.id=? AND b.active AND r.active AND p.active FOR UPDATE OF b
-                """,(rs,row)->rs.getObject(1,UUID.class),body.bedId());
+                """,(rs,row)->new BedTarget(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class)),body.bedId());
         if (beds.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Available bed not found");
+        if (hasOtherActiveBooking(user,beds.get(0).propertyId(),null))
+            throw new ActiveBookingConflict("You already have an active request or booking at this property.");
         Integer occupied=jdbc.queryForObject("SELECT count(*) FROM bookings WHERE bed_id=? AND status='APPROVED'",Integer.class,body.bedId());
         if (occupied != null && occupied > 0) throw new ResponseStatusException(HttpStatus.CONFLICT,"Bed is occupied");
         return jdbc.queryForMap("INSERT INTO bookings(tenant_user_id,bed_id) VALUES (?,?) RETURNING id,status",user,body.bedId());
@@ -60,12 +85,23 @@ public class BookingController {
     @PostMapping("/owner/bookings/{id}/approve")
     @Transactional
     public void approve(@AuthenticationPrincipal UUID user,@PathVariable UUID id) {
+        List<ApprovalTarget> targets=jdbc.query("""
+                SELECT b.id,r.property_id,bk.tenant_user_id FROM bookings bk JOIN beds b ON b.id=bk.bed_id
+                JOIN rooms r ON r.id=b.room_id JOIN properties p ON p.id=r.property_id
+                WHERE bk.id=? AND p.owner_id=? AND b.active AND r.active AND p.active
+                """,(rs,row)->new ApprovalTarget(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
+                rs.getObject(3,UUID.class)),id,access.owner(user));
+        if (targets.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Booking or active bed not found");
+        ApprovalTarget target=targets.get(0);
+        lockCustomer(target.tenantId());
         List<UUID> beds=jdbc.query("""
                 SELECT b.id FROM bookings bk JOIN beds b ON b.id=bk.bed_id JOIN rooms r ON r.id=b.room_id
                 JOIN properties p ON p.id=r.property_id
                 WHERE bk.id=? AND p.owner_id=? AND b.active AND r.active AND p.active FOR UPDATE OF b
                 """,(rs,row)->rs.getObject(1,UUID.class),id,access.owner(user));
         if (beds.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Booking or active bed not found");
+        if (hasOtherActiveBooking(target.tenantId(),target.propertyId(),id))
+            throw new ActiveBookingConflict("This customer has another active request or booking at this property.");
         Integer occupied=jdbc.queryForObject("SELECT count(*) FROM bookings WHERE bed_id=? AND status='APPROVED'",Integer.class,beds.get(0));
         if (occupied != null && occupied > 0) throw new ResponseStatusException(HttpStatus.CONFLICT,"Bed is occupied");
         Access.found(jdbc.update("UPDATE bookings SET status='APPROVED',updated_at=now() WHERE id=? AND status='PENDING'",id));
