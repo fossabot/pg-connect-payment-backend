@@ -18,8 +18,9 @@ import java.util.UUID;
 public class PaymentOrderReservation {
   private final RentInvoiceRepository invoices;
   private final PaymentOrderRepository orders;
-  public PaymentOrderReservation(RentInvoiceRepository invoices, PaymentOrderRepository orders) {
-    this.invoices=invoices; this.orders=orders;
+  private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+  public PaymentOrderReservation(RentInvoiceRepository invoices, PaymentOrderRepository orders,org.springframework.jdbc.core.JdbcTemplate jdbc) {
+    this.invoices=invoices; this.orders=orders; this.jdbc=jdbc;
   }
 
   @Transactional
@@ -28,6 +29,8 @@ public class PaymentOrderReservation {
     if (existing.isPresent()) return validateExisting(existing.get(),invoiceId,user,requestedAmount);
     var invoice=invoices.findByIdForUpdate(invoiceId).orElseThrow(() -> new NoSuchElementException("Invoice not found"));
     if (!invoice.getTenantUserId().equals(user)) throw new SecurityException("Invoice does not belong to authenticated tenant");
+    if (!jdbc.queryForList("SELECT id FROM marketplace_checkouts WHERE invoice_id=? AND status IN ('CREATING','OPEN')",UUID.class,invoiceId).isEmpty())
+      throw new IllegalStateException("Resume or cancel the existing Razorpay checkout first");
     existing=orders.findByIdempotencyKey(key);
     if (existing.isPresent()) return validateExisting(existing.get(),invoiceId,user,requestedAmount);
     BigDecimal amount=requestedAmount.setScale(2,RoundingMode.UNNECESSARY);

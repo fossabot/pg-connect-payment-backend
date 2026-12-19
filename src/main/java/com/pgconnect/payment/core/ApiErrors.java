@@ -10,6 +10,23 @@ import java.util.NoSuchElementException;
 
 @RestControllerAdvice
 public class ApiErrors {
+    @ExceptionHandler(org.springframework.web.client.RestClientException.class)
+    ProblemDetail gatewayUnavailable(org.springframework.web.client.RestClientException ex) {
+        org.slf4j.LoggerFactory.getLogger(ApiErrors.class).warn("Payment gateway request failed: {}",ex.getClass().getSimpleName());
+        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY,
+                "Payment gateway unavailable. Your saved checkout or refund will be reconciled; check its status before retrying.");
+    }
+    @ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
+    ProblemDetail status(org.springframework.web.server.ResponseStatusException ex) {
+        return ProblemDetail.forStatusAndDetail(ex.getStatusCode(),ex.getReason());
+    }
+    @ExceptionHandler(BookingController.PricingChangedConflict.class)
+    ProblemDetail pricingChanged(BookingController.PricingChangedConflict ex) {
+        ProblemDetail problem=ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,ex.getMessage());
+        problem.setProperty("code","PRICING_CHANGED");
+        return problem;
+    }
+
     @ExceptionHandler(BookingController.ActiveBookingConflict.class)
     ProblemDetail activeBookingConflict(BookingController.ActiveBookingConflict ex) {
         ProblemDetail problem=ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,ex.getMessage());

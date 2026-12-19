@@ -25,6 +25,12 @@ public class InvoiceController {
             @NotNull @DecimalMin("0.01") @Digits(integer=12,fraction=2) BigDecimal amount,@NotNull LocalDate dueDate) {}
     @PostMapping("/owner/invoices")
     public Map<String,Object> create(@AuthenticationPrincipal UUID user,@Valid @RequestBody InvoiceInput body) {
+        UUID owner=access.owner(user);
+        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM bookings bk JOIN beds b ON b.id=bk.bed_id JOIN rooms r ON r.id=b.room_id
+                JOIN properties p ON p.id=r.property_id WHERE bk.id=? AND p.owner_id=? AND bk.tenant_user_id IS NULL)
+                """,Boolean.class,body.bookingId(),owner)))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Walk-in residents are not linked to a verified customer account; online invoices are unavailable");
         String number="INV-"+UUID.randomUUID().toString().toUpperCase();
         List<Map<String,Object>> rows=jdbc.queryForList("""
                 INSERT INTO rent_invoices(invoice_number,tenant_user_id,owner_id,property_id,total_amount,due_date)
@@ -32,7 +38,7 @@ public class InvoiceController {
                 FROM bookings bk JOIN beds b ON b.id=bk.bed_id JOIN rooms r ON r.id=b.room_id
                 JOIN properties p ON p.id=r.property_id WHERE bk.id=? AND bk.status='APPROVED' AND p.owner_id=?
                 RETURNING id,invoice_number AS "invoiceNumber",status
-                """,number,body.amount(),body.dueDate(),body.bookingId(),access.owner(user));
+                """,number,body.amount(),body.dueDate(),body.bookingId(),owner);
         if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Active booking not found");
         return rows.get(0);
     }
@@ -44,7 +50,9 @@ public class InvoiceController {
         return jdbc.queryForList("""
                 SELECT id,invoice_number AS "invoiceNumber",tenant_user_id AS "tenantId",property_id AS "propertyId",
                   currency,total_amount AS "totalAmount",amount_paid AS "amountPaid",total_amount-amount_paid AS balance,
-                  due_date AS "dueDate",status
+                  due_date AS "dueDate",status,
+                  (SELECT id FROM marketplace_checkouts c WHERE c.invoice_id=rent_invoices.id AND c.status IN ('CREATING','OPEN') LIMIT 1) AS "checkoutId",
+                  (SELECT id FROM marketplace_checkouts c WHERE c.invoice_id=rent_invoices.id AND c.status='PAID' ORDER BY created_at DESC,id DESC LIMIT 1) AS "paymentCheckoutId"
                 FROM rent_invoices WHERE
                 """+column+"=? ORDER BY created_at DESC LIMIT 100",id);
     }
@@ -60,7 +68,7 @@ public class InvoiceController {
                     JOIN properties p ON p.id=r.property_id WHERE p.owner_id=? AND bk.status='APPROVED') AS occupied,
                   (SELECT count(*) FROM beds b JOIN rooms r ON r.id=b.room_id JOIN properties p ON p.id=r.property_id
                     WHERE p.owner_id=? AND p.active AND r.active AND b.active AND NOT EXISTS
-                      (SELECT 1 FROM bookings bk WHERE bk.bed_id=b.id AND bk.status='APPROVED')) AS "vacantBeds",
+                      (SELECT 1 FROM bookings bk WHERE bk.bed_id=b.id AND (bk.status='APPROVED' OR (bk.status='PAYMENT_PENDING' AND bk.hold_expires_at>now())))) AS "vacantBeds",
                   (SELECT COALESCE(sum(total_amount-amount_paid),0) FROM rent_invoices
                     WHERE owner_id=? AND status IN ('UNPAID','PARTIALLY_PAID')) AS "rentDue"
                 """,owner,owner,owner,owner);

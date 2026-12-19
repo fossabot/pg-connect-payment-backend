@@ -18,10 +18,11 @@ public class StripePaymentProcessor {
   private final PaymentOrderRepository orders;
   private final RentInvoiceRepository invoices;
   private final PaymentTransactionRepository transactions;
+  private final com.pgconnect.payment.core.OwnerLedger ledger;
 
   public StripePaymentProcessor(PaymentOrderRepository orders, RentInvoiceRepository invoices,
-                                PaymentTransactionRepository transactions) {
-    this.orders=orders; this.invoices=invoices; this.transactions=transactions;
+                                PaymentTransactionRepository transactions,com.pgconnect.payment.core.OwnerLedger ledger) {
+    this.orders=orders; this.invoices=invoices; this.transactions=transactions; this.ledger=ledger;
   }
 
   @Transactional
@@ -48,5 +49,6 @@ public class StripePaymentProcessor {
     transactions.save(new PaymentTransaction(UUID.randomUUID(), order.getId(), intent.getId(), received, null, OffsetDateTime.now()));
     invoice.applyPayment(received);
     order.markPaid();
+    ledger.rent(invoice.getOwnerId(),intent.getId(),received);
   }
 }

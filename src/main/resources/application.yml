@@ -27,3 +27,10 @@ stripe:
   test-checkout-enabled: ${STRIPE_TEST_CHECKOUT_ENABLED:false}
   success-url: ${STRIPE_SUCCESS_URL:http://localhost:8080/api/v1/payment/success}
   cancel-url: ${STRIPE_CANCEL_URL:http://localhost:8080/api/v1/payment/cancel}
+marketplace:
+  instant-enabled: ${INSTANT_BOOKING_ENABLED:false}
+razorpay:
+  key-id: ${RAZORPAY_KEY_ID:}
+  key-secret: ${RAZORPAY_KEY_SECRET:}
+  webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:}
+  test-checkout-enabled: ${RAZORPAY_TEST_CHECKOUT_ENABLED:false}

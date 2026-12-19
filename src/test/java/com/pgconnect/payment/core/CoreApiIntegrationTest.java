@@ -285,6 +285,96 @@ class CoreApiIntegrationTest {
     }
 
     @Test
+    void roomPricingAndBookingsPreserveAgreedTerms() throws Exception {
+        JsonNode owner=signIn("+919000000080"), tenant=signIn("+919000000081"), other=signIn("+919000000082");
+        String ownerToken=owner.get("accessToken").asText(), tenantToken=tenant.get("accessToken").asText(),
+                otherToken=other.get("accessToken").asText();
+        jdbc.update("INSERT INTO owner_profiles(id,user_id,display_name) VALUES (?,?,?)",
+                UUID.randomUUID(),UUID.fromString(owner.get("userId").asText()),"Owner");
+        String property=postJson("/api/v1/owner/properties",ownerToken,
+                Map.of("name","Pricing PG","description","","address","Road","area","OMR","city","Chennai","active",true),200)
+                .get("id").asText();
+        String path="/api/v1/owner/properties/"+property+"/rooms";
+        Map<String,Object> prices=Map.of("name","Shared","monthlyRent","8000","monthlyRentWithFood","10000",
+                "advanceAmount","15000","refundableAdvance","12000","nonRefundableReason","Administration fee",
+                "refundTerms","Pay after approval. Give 30 days notice. Refund within 14 days after checkout, less damage deductions.");
+        for (Map<String,Object> invalid : List.of(
+                Map.<String,Object>of("refundableAdvance","15000.01"),
+                Map.<String,Object>of("advanceAmount","-1"),
+                Map.<String,Object>of("monthlyRentWithFood","7999"),
+                Map.<String,Object>of("refundTerms"," "),
+                Map.<String,Object>of("nonRefundableReason"," "))) {
+            Map<String,Object> body=new java.util.HashMap<>(prices);
+            body.putAll(invalid);
+            postJson(path,ownerToken,body,400);
+        }
+        String room=postJson(path,ownerToken,prices,200).get("id").asText();
+        String bed=postJson("/api/v1/owner/rooms/"+room+"/beds",ownerToken,Map.of("label","A"),200).get("id").asText();
+        String otherBed=postJson("/api/v1/owner/rooms/"+room+"/beds",ownerToken,Map.of("label","B"),200).get("id").asText();
+        mvc.perform(get("/api/v1/properties/"+property)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.rooms[0].monthlyRentWithFood").value(10000))
+                .andExpect(jsonPath("$.rooms[0].nonRefundableAdvance").value(3000));
+        postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed),400);
+        postJson("/api/v1/customer/bookings",tenantToken,Map.of("bedId",bed,"withFood",true,"pricingVersion",0),200);
+        Map<String,Object> changed=new java.util.HashMap<>(prices);
+        changed.put("monthlyRent","9000");
+        changed.remove("monthlyRentWithFood");
+        changed.put("advanceAmount","18000");
+        changed.put("refundTerms","New refund conditions.");
+        changed.put("active",true);
+        mvc.perform(put("/api/v1/owner/rooms/"+room).header("Authorization","Bearer "+ownerToken)
+                .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(changed))).andExpect(status().isOk());
+        for (String bookingPath : List.of("/api/v1/customer/bookings","/api/v1/owner/bookings")) {
+            mvc.perform(get(bookingPath).header("Authorization","Bearer "+
+                    (bookingPath.contains("/customer/") ? tenantToken : ownerToken)))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$[0].withFood").value(true))
+                    .andExpect(jsonPath("$[0].monthlyRent").value(10000))
+                    .andExpect(jsonPath("$[0].advanceAmount").value(15000))
+                    .andExpect(jsonPath("$[0].refundableAdvance").value(12000))
+                    .andExpect(jsonPath("$[0].nonRefundableAdvance").value(3000))
+                    .andExpect(jsonPath("$[0].refundTerms").value(prices.get("refundTerms")));
+        }
+        JsonNode stale=postJson("/api/v1/customer/bookings",otherToken,
+                Map.of("bedId",otherBed,"withFood",false,"pricingVersion",0),409);
+        assertEquals("PRICING_CHANGED",stale.get("code").asText());
+        postJson("/api/v1/customer/bookings",otherToken,
+                Map.of("bedId",otherBed,"withFood",true,"pricingVersion",1),400);
+        postJson("/api/v1/customer/bookings",otherToken,
+                Map.of("bedId",otherBed,"withFood",false,"pricingVersion",1),200);
+        mvc.perform(get("/api/v1/customer/bookings").header("Authorization","Bearer "+otherToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].monthlyRent").value(9000))
+                .andExpect(jsonPath("$[0].withFood").value(false));
+        mvc.perform(get("/api/v1/owner/properties/"+property+"/rooms").header("Authorization","Bearer "+ownerToken))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].pricingVersion").value(1))
+                .andExpect(jsonPath("$[0].monthlyRentWithFood").isEmpty());
+    }
+
+    @Test
+    void cityPriorityPreservesOtherCitiesAndFilters() throws Exception {
+        JsonNode owner=signIn("+919000000070");
+        UUID ownerId=UUID.randomUUID();
+        jdbc.update("INSERT INTO owner_profiles(id,user_id,display_name) VALUES (?,?,?)",
+                ownerId,UUID.fromString(owner.get("userId").asText()),"Owner");
+        String token=owner.get("accessToken").asText();
+        for (String city : List.of("Chennai","Bangalore","Bengaluru","Delhi")) {
+            postJson("/api/v1/owner/properties",token,
+                Map.of("name","Priority "+city,"description","","address","Road","area","Area","city",city,"active",true),200);
+        }
+        mvc.perform(get("/api/v1/properties").param("query","Priority").param("priorityCity","Madras"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(4))
+            .andExpect(jsonPath("$[0].city").value("Chennai"));
+        mvc.perform(get("/api/v1/properties").param("query","Priority").param("priorityCity"," BANGALORE "))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[0].city").value(org.hamcrest.Matchers.isOneOf("Bangalore","Bengaluru")))
+            .andExpect(jsonPath("$[1].city").value(org.hamcrest.Matchers.isOneOf("Bangalore","Bengaluru")));
+        mvc.perform(get("/api/v1/properties").param("query","Priority Delhi").param("priorityCity","Chennai"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].city").value("Delhi"));
+        mvc.perform(get("/api/v1/properties").param("query","Priority").param("priorityCity","Chennai").param("offset","1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(3));
+    }
+
+    @Test
     void filtersAmenitiesAndSavedPropertiesAreScopedToUsers() throws Exception {
         JsonNode owner=signIn("+919000000008"), other=signIn("+919000000009");
         String ownerToken=owner.get("accessToken").asText(), otherToken=other.get("accessToken").asText();

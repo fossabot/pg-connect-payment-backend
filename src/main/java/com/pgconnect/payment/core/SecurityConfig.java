@@ -38,7 +38,7 @@ public class SecurityConfig {
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/dev/otp", "/api/v1/auth/dev/verify",
-                                "/api/v1/auth/firebase/register", "/api/v1/webhooks/stripe").permitAll()
+                                "/api/v1/auth/firebase/register", "/api/v1/webhooks/stripe", "/api/v1/webhooks/razorpay").permitAll()
                         .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/info", "/api/v1/properties", "/api/v1/properties/*").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/properties/*/photos", "/api/v1/properties/*/photos/*").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/amenities").permitAll()

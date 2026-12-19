@@ -19,7 +19,7 @@ these endpoints; other screens and production integrations remain incomplete.
   development, with a cover photo and ordering.
 - Standard amenities, property search filters and user-specific saved PGs.
 
-Owner approval is required before property management. Booking requests are
+Owner approval is required before property management. **Legacy** booking requests are
 pending until the owner approves them; approval rejects other pending requests
 for the same bed. A customer may have only one pending or approved booking
 per property, including across different rooms; other properties are independent.
@@ -27,6 +27,104 @@ Cancellation, rejection or completion releases the restriction once no other
 active booking remains. Existing duplicate requests are not changed automatically;
 resolve them before approving another request for that customer and property.
 Approved bookings represent occupancy until completed.
+
+## Instant booking and platform accounting (Razorpay test mode)
+
+V8 adds an opt-in instant booking flow; existing pending requests are not
+converted into paid bookings. Set `INSTANT_BOOKING_ENABLED=true` locally to
+replace new requests with checkout. When off, the original request API/UI
+remains available. Already-created checkout records still reconcile.
+
+Configure these **backend-only** values securely in your local environment,
+not in source, the app, or chat:
+
+- `RAZORPAY_TEST_CHECKOUT_ENABLED=true`
+- `RAZORPAY_KEY_ID` (must start with `rzp_test_`)
+- `RAZORPAY_KEY_SECRET`
+- `RAZORPAY_WEBHOOK_SECRET` for signed webhook delivery.
+
+Live keys fail startup when checkout is enabled. Without test configuration,
+checkout returns HTTP 503, explicitly; there is no fake payment fallback.
+Configure a test webhook at `/api/v1/webhooks/razorpay`, including payment and
+refund events. The raw body is HMAC-verified; payment amounts/currency/order
+association are independently fetched and checked. Authorized payments are
+captured only while checkout is valid. Polling every 30 seconds recovers
+missed callbacks, uncertain order creation, late payments and pending refunds.
+Captured payments after release, or after inventory becomes inactive, are
+fully refunded without taking a bed from another resident.
+
+All paths below start with `/api/v1` and require customer/owner authentication:
+
+- `GET /booking-settings`: feature/test gates and business rules.
+- `POST /customer/booking-checkouts`: `bedId`, `withFood`, `pricingVersion`,
+  exact `moveInDate`, `idempotencyKey`. Move-in must be today through 7 days ahead;
+  full configured positive advance is collected. A checkout holds inventory
+  for ten minutes, not 24 hours. Each customer may hold only one checkout,
+  and may have only one active request/checkout/booking per PG.
+- `GET /customer/checkouts/{id}` and `POST /customer/checkouts/{id}/reconcile`:
+  persisted payment, booking, expiry and refund status. Only verified capture
+  marks a booking `APPROVED` (confirmed). Price snapshots are immutable.
+- `POST /customer/checkouts/{id}/cancel`: releases inventory immediately.
+  Before owner-recorded check-in, captured online advance is refunded in full,
+  with no arbitrary cancellation fee. Late capture still triggers refund.
+- `POST /customer/booking-enquiries`: `roomId`, `withFood`, `moveInDate`
+  8-365 days ahead. No charge, inventory allocation or guarantee.
+  Customer/owner `GET /{customer|owner}/booking-enquiries` lists enquiries.
+- `POST /owner/walk-in-bookings`: `registrationId` (UUID for retries), `bedId`,
+  `pricingVersion`, `withFood`, `moveInDate`, `residentName`, `residentPhone`,
+  `paymentMethod` (`CASH`, `UPI`, `BANK`), `amountPaid` (advance received only),
+  `paymentReference`. UPI/bank collections require a reference. Shared row
+  locks and a database uniqueness constraint prevent online/walk-in overlap.
+  These are owner-recorded payments, not platform cash. No unverified account
+  linking or online rent invoice is created.
+- `POST /owner/bookings/{id}/check-in`: record actual arrival, on/after the
+  agreed move-in date. This releases advance credits for settlement.
+- `POST /customer/rent-checkouts`: `invoiceId`, `idempotencyKey`; charges the
+  server-calculated outstanding rent. An unfinished Stripe checkout and a
+  Razorpay checkout cannot coexist for an invoice; resume/cancel the old one.
+- `GET /owner/checkouts/{id}` and `POST /owner/checkouts/{id}/refund` with
+  `amount`, `reason`: refund remaining captured funds. Pending refunds cannot
+  overlap. Requests use durable refund IDs and gateway idempotency keys.
+  Failed refunds reverse owner debits and remain visibly failed. Refunded rent
+  reverses its proportionate commission without cumulative rounding gains.
+  Rent invoices retain gross paid amounts; refunds are separate credit notes,
+  not automatic new rent charges. Complete a departed resident's booking
+  separately to free the bed.
+- `GET /owner/settlement-statement`: ledger, held/eligible balance, reserve,
+  debt and weekly test statements. `POST /admin/settlements/test-run?weekStart=YYYY-MM-DD`
+  explicitly simulates a past/current Monday batch (test credentials required).
+
+### Money rules and launch limitations
+
+Commission is **5% of paid rent only**, including verified Stripe rent
+payments. Advance/deposit and non-refundable advance portions earn no
+commission. Online advances stay held until owner-recorded check-in. Weekly
+simulation runs Monday at **09:00 Asia/Kolkata**, using that cutoff and the
+current available balance, withholding a fixed **INR 1,000 per owner**. Refunds
+reduce that owner's balance before payout; when funds have already been paid
+out, the platform funds the refund and records the negative balance as owner
+debt. Future credits recover debt before another payout. Another owner's
+balance is never used in their ledger. No owner bank account is automatically
+debited.
+
+Every settlement is `TEST_SIMULATED`; **no bank transfer or live payment is
+implemented**. Test gateway balance must still be funded for refunds to
+process; a ledger debt is not an actual bank recovery. Refunds requested
+outside this app require manual reconciliation. Gateway fees/taxes are not
+charged to customers or silently deducted from owners in this test model.
+Before launch, obtain marketplace/payment onboarding approval, define
+fee/tax and funding arrangements, deposit custody and reserves, disputes,
+receipts, payout authorization, verified walk-in account linking and abuse
+limits. Ordinary payment refunds cannot handle indefinite deposit custody
+(Razorpay's normal refund window is six months); implement an approved
+long-term return mechanism before accepting long stays.
+
+Backend integration tests use injected gateway doubles in an isolated
+database, not real sandbox payments. Run with `PGCONNECT_INTEGRATION_TESTS=true`,
+explicit test `DB_URL`/username/password, `SPRING_SQL_INIT_MODE=never` and
+`SPRING_JPA_DEFER_DATASOURCE_INITIALIZATION=false`. Never point tests at the
+original/shared database. Real device and actual Razorpay test-account
+checkout/refund validation are required before release.
 
 ## Local setup
 
@@ -40,13 +138,20 @@ Run locally with `SPRING_PROFILES_ACTIVE=dev mvn spring-boot:run`. **The dev
 profile returns OTP codes in API responses and must never be enabled in a
 deployed or publicly accessible environment.** It does not send SMS.
 
-The `dev` profile also seeds four fictional Bengaluru PG listings, their
-rooms, beds and amenities, plus demo owner and resident accounts with sample
-bookings, a saved stay and an invoice. The seed data is idempotent and is not
+The `dev` profile also seeds four fictional PG listings (two in Chennai and two
+in Bengaluru), eight rooms with food/no-food pricing, advance/refund terms,
+16 beds and amenities. Demo accounts have two legacy bookings, an
+owner-recorded cash walk-in, saved stays, an unpaid invoice and a future enquiry.
+No gateway-confirmed payments or platform ledger credits are fabricated.
+The seed data is idempotent and is not
 loaded by other profiles. In the Flutter app, sign in with `+15555550102` to
 see the populated customer screens, or `+15555550101` to see owner screens.
-Use the development OTP returned by the backend for either account; any other
-phone number can be used to explore as a new customer.
+Use `+919876543210` for a customer with no active bookings, ready to explore or
+book. Use the development OTP displayed in the app; no SMS is sent.
+Any other phone number can be used to explore as a new customer.
+The local backend is normally run with SQL initialization disabled to avoid
+reseeding during restarts; deliberate data resets must preserve Flyway history
+and the amenity catalog and must never target the original/shared database.
 
 ## Firebase phone authentication
 
@@ -93,7 +198,7 @@ reach the server; restrict access at the network or deployment layer if needed.
 ### Try the API
 
 All paths start with `/api/v1`. Requests and responses use JSON. Except for
-property search/details, the amenities catalog, dev OTP and the Stripe webhook, requests require
+property search/details, the amenities catalog, dev OTP and signed payment webhooks, requests require
 `Authorization: Bearer <accessToken>`. Firebase registration also requires a
 verified Firebase ID token.
 
@@ -118,7 +223,12 @@ verified Firebase ID token.
    `PUT /owner/rooms/{id}` (`name`, `monthlyRent`, `active`) and beds with
    `PUT /owner/beds/{id}` (`label`, `active`). Inactive inventory is hidden
    from discovery; existing approved occupancies remain recorded.
-4. Customers can search `GET /properties?query=Chennai&offset=0` and view
+4. Customers can search `GET /properties?query=Chennai&offset=0` or use
+   `GET /properties?priorityCity=Chennai` to show that city's results first
+   without excluding other cities. Priority is applied before pagination and
+   preserves all search filters; Bangalore/Bengaluru and Madras/Chennai are
+   treated as aliases. No coordinates are required.
+   Customers can view
    `GET /properties/{id}`. Property details include `requestedBedIds` for the
    authenticated user's pending requests, and `activeBookings` contains their
    pending and approved bookings with room and bed labels (both are empty for
@@ -163,6 +273,29 @@ the bearer session rather than the old caller-controlled
 `invoiceId`, `amount`, and `customerEmail` in the body. The response includes
 the Stripe client secret as `paymentSessionId`. Do not log or expose it to
 other users.
+
+### Room pricing and advance disclosure
+
+Room creation/update accepts `monthlyRent` (without food), optional
+`monthlyRentWithFood` (total including food), `advanceAmount`,
+`refundableAdvance`, `nonRefundableReason` and `refundTerms`. Omitted advance
+amounts default to zero for compatibility with existing rooms. Room updates
+replace these fields; clients editing configured pricing must send the full
+breakdown. Amounts use decimal INR values with at most two fractional digits.
+The food price must be at least the base rent, the refundable portion cannot
+exceed the advance, and positive advances require refund/payment terms.
+A non-refundable portion requires a reason.
+
+Property details and owner inventory expose the breakdown and `pricingVersion`.
+`POST /customer/bookings` accepts `bedId`, `withFood` and `pricingVersion`;
+the version is required when food pricing or an advance is configured.
+Changed pricing returns HTTP 409 with `code: PRICING_CHANGED`, without creating
+a request. Prices are read and locked on the server, not accepted from the client.
+New bookings snapshot the selected rent, food choice, advance breakdown and terms;
+customer and owner booking lists return these agreed values even after room edits.
+Legacy bookings keep unknown pricing as null rather than inventing a snapshot.
+This is a disclosure/request feature, not advance collection or refund processing;
+existing rent invoices and Stripe checkout are unchanged.
 
 ### Stripe test checkout
 
