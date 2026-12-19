@@ -1,4 +1,6 @@
 # PG Connect backend starter
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fmounishmars%2Fpg-connect-payment-backend.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fmounishmars%2Fpg-connect-payment-backend?ref=badge_shield)
+
 
 Spring Boot/PostgreSQL backend for the PG Connect Flutter starter. This is a
 development foundation, **not production-ready software**. The Flutter app
@@ -450,3 +452,7 @@ DB_USERNAME=your_test_user DB_PASSWORD=your_test_password mvn test
 The tests exercise development OTP, authorization, owner approval, bookings,
 and invoice isolation, signature verification, payment validation and
 idempotency. They do not exercise Stripe network calls or a real sandbox webhook.
+
+
+## License
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fmounishmars%2Fpg-connect-payment-backend.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fmounishmars%2Fpg-connect-payment-backend?ref=badge_large)
