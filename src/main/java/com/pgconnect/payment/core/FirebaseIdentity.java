@@ -79,4 +79,14 @@ class FirebaseIdentity {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Unable to revoke sessions",e);
         }
     }
+
+    void disable(String uid) {
+        try {
+            auth.updateUser(new com.google.firebase.auth.UserRecord.UpdateRequest(uid).setDisabled(true));
+            auth.revokeRefreshTokens(uid);
+        } catch (FirebaseAuthException e) {
+            log.warn("Firebase account disabling failed: {}",e.getAuthErrorCode());
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Unable to disable authentication account; deletion was not completed",e);
+        }
+    }
 }

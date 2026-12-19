@@ -114,7 +114,7 @@ outside this app require manual reconciliation. Gateway fees/taxes are not
 charged to customers or silently deducted from owners in this test model.
 Before launch, obtain marketplace/payment onboarding approval, define
 fee/tax and funding arrangements, deposit custody and reserves, disputes,
-receipts, payout authorization, verified walk-in account linking and abuse
+statutory invoicing, payout authorization, verified walk-in account linking and abuse
 limits. Ordinary payment refunds cannot handle indefinite deposit custody
 (Razorpay's normal refund window is six months); implement an approved
 long-term return mechanism before accepting long stays.
@@ -125,6 +125,94 @@ explicit test `DB_URL`/username/password, `SPRING_SQL_INIT_MODE=never` and
 `SPRING_JPA_DEFER_DATASOURCE_INITIALIZATION=false`. Never point tests at the
 original/shared database. Real device and actual Razorpay test-account
 checkout/refund validation are required before release.
+
+## Operational features (V9)
+
+- Durable, user-scoped inbox notifications for booking status changes, verified
+  payments and refund status changes. Database triggers create them in the same
+  transaction as the business event; repeated gateway callbacks do not duplicate
+  notifications. `GET /api/v1/notifications?page=0` returns 50 items, unread count
+  and push configuration status. Mark one/all read with
+  `POST /notifications/{id}/read` and `/notifications/read-all`.
+- An hourly recovery job creates one reminder per unpaid invoice per India
+  calendar day, starting three days before its due date, including overdue rent.
+  Paid/void invoices are excluded. Disable scheduling in integration tests with
+  `operations.jobs-enabled=false`; reminder tests invoke the job explicitly.
+- Scoped payment/refund acknowledgements at `GET /receipts` and
+  `/receipts/{PAYMENT|REFUND|STRIPE}/{id}`. Only verified captures, successful
+  Stripe transactions and processed gateway refunds qualify. Every current
+  record is test-mode, not a GST invoice; unpaid invoices and owner-recorded cash
+  are never represented as gateway receipts. Flutter exports these as PDF.
+- Customer/owner support tickets (`/support/tickets`, `/{id}`, `/{id}/messages`)
+  and protected admin replies/status updates (`/admin/support/tickets`).
+  Lists/messages are paginated in groups of 50. At most ten unresolved tickets
+  per account. Configure real contact buttons with `PGCONNECT_SUPPORT_PHONE`
+  (international number) and `PGCONNECT_SUPPORT_EMAIL`; empty values show an
+  explicit not-configured message, with tickets still available.
+- `GET/POST /account/deletion`: admin-reviewed requests, not instant deletion.
+  `/admin/account-deletions/{id}` exposes blockers; `/{id}/review` accepts
+  `decision` (`APPROVE`/`REJECT`) and `note`. Approval blocks active stays,
+  unpaid invoices, open payments, pending refunds/settlements, owner balances
+  and unreturned refundable advances. It anonymizes profile/support data,
+  clears saves/enquiries/device tokens, deactivates owned listings and revokes
+  access. Required booking, financial and audit records remain. Firebase users
+  are disabled and refresh tokens revoked; their UID is retained to prevent
+  re-registration of that disabled identity. Do not include sensitive details
+  in review/audit notes. Legal retention periods, backup erasure and any
+  externally held deposit/damage-deduction resolution need a launch policy.
+- The mobile admin workspace uses existing server-controlled `is_admin` access:
+  owner approvals, support, deletion reviews, read-only booking/payment/refund/
+  simulated-settlement records and audit history. No public admin signup or live
+  payout control. No role is granted by a client request.
+
+### Device push configuration
+
+For local development, Application Default Credentials can use an authorized
+Google account instead of a downloaded service-account private key:
+
+```bash
+gcloud auth application-default login --project=pg-connect-test
+gcloud auth application-default set-quota-project pg-connect-test
+```
+
+Complete sign-in yourself and keep the generated OAuth credential file private.
+The current local runtime uses:
+
+```bash
+PGCONNECT_PUSH_ENABLED=true
+PGCONNECT_PUSH_PROJECT_ID=pg-connect-test
+GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/gcloud/application_default_credentials.json"
+```
+
+Keep the existing dedicated `pgconnect_dev` database, localhost binding, dev
+profile and disabled automatic SQL seeding settings when restarting. User ADC
+is for this local test, not a production service identity. Production should use
+a minimally scoped managed service identity, appropriate FCM permissions and
+secret/credential lifecycle controls. Never commit, display or share OAuth
+tokens or credential-file contents. No new IAM grants or private keys are
+created by this app.
+
+Set `PGCONNECT_PUSH_ENABLED=true`, `PGCONNECT_PUSH_PROJECT_ID` and securely
+provide Application Default Credentials for a Firebase project with Cloud
+Messaging enabled. Never place service-account credentials in source or the
+mobile app. Push can use development OTP locally; Firebase **authentication**
+still cannot use the dev profile. The mobile build needs its matching Firebase
+client configuration and `FIREBASE_PUSH_ENABLED=true` (see Flutter README).
+User consent registers a scoped token at `POST /push-devices`; deletion and
+logout remove tokens. Lock-screen messages are generic, containing no payment,
+booking or support details.
+
+A durable per-device delivery table retries transient errors five times, five
+minutes apart, records terminal failure and removes unregistered tokens.
+Multiple workers claim deliveries with row locks. Push is best-effort and may
+duplicate after a crash following gateway acceptance; the inbox is canonical.
+Only unread notifications from the last seven days and devices seen in the
+last sixty days are dispatched. Disabled/missing configuration does not fake
+delivery. Monitor `push_deliveries` failures and scheduler logs.
+Real Firebase sends have been verified with the local Android emulator,
+including the foreground banner, background system notification and tap-to-inbox
+navigation. Normal terminated-process delivery, physical phones and iOS/APNs
+remain separate validation requirements.
 
 ## Local setup
 
@@ -149,6 +237,11 @@ see the populated customer screens, or `+15555550101` to see owner screens.
 Use `+919876543210` for a customer with no active bookings, ready to explore or
 book. Use the development OTP displayed in the app; no SMS is sent.
 Any other phone number can be used to explore as a new customer.
+The current local `pgconnect_dev` also has an explicitly approved demo admin,
+`+15555550104`; use the displayed development OTP and open Profile ->
+Admin workspace. This account was created locally, not by the automatic seed
+or a public registration endpoint. A fictional support ticket with an admin
+reply is available for the clean customer to exercise the support/inbox flow.
 The local backend is normally run with SQL initialization disabled to avoid
 reseeding during restarts; deliberate data resets must preserve Flyway history
 and the amenity catalog and must never target the original/shared database.
@@ -325,16 +418,17 @@ to be tested with the account's own sandbox configuration.
 
 ## Important gaps
 
-- Stripe checkout is test-only. Refund and dispute events, ledger entries,
-  recovery/operations and production security are incomplete. Do not enable
-  live payments.
+- Stripe checkout is test-only. Stripe-specific refund/dispute integration and
+  production security remain incomplete; verified Stripe rent uses the shared
+  owner ledger. Do not enable live payments.
 - Stripe Connect onboarding, settlement, refunds, ledger and reconciliation
   are not implemented. Existing payment-related database tables are not proof
   that these workflows exist.
-- Production authentication, authorization review, rate limiting, production media storage,
-  notification delivery, subscriptions, receipts and full inventory
-  management are not implemented. Existing placeholder screens need Flutter
-  integration and further product requirements.
+- Production authentication validation, authorization review, rate limiting,
+  production media storage, real device push validation, subscriptions,
+  statutory tax invoicing and advanced inventory management remain incomplete.
+  V9 supplies the test operational APIs/mobile screens, not a production launch
+  guarantee.
 - Migration V2 creates a unique owner-per-user index; inspect and resolve any
   duplicate owner profiles before applying it to an existing database.
 - Migration V3 enforces one open Stripe order per invoice; resolve duplicate

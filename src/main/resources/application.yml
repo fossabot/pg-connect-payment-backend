@@ -34,3 +34,10 @@ razorpay:
   key-secret: ${RAZORPAY_KEY_SECRET:}
   webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:}
   test-checkout-enabled: ${RAZORPAY_TEST_CHECKOUT_ENABLED:false}
+operations:
+  push:
+    enabled: ${PGCONNECT_PUSH_ENABLED:false}
+    project-id: ${PGCONNECT_PUSH_PROJECT_ID:}
+  support:
+    phone: ${PGCONNECT_SUPPORT_PHONE:}
+    email: ${PGCONNECT_SUPPORT_EMAIL:}

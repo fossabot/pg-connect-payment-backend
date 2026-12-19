@@ -12,6 +12,9 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.validation.annotation.Validated;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Max;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -19,6 +22,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1")
 @SecurityRequirement(name="bearerAuth")
+@Validated
 public class AccountController {
     private final JdbcTemplate jdbc;
     private final Access access;
@@ -52,6 +56,7 @@ public class AccountController {
         } else {
             jdbc.update("DELETE FROM auth_sessions WHERE token_hash=? AND user_id=?", Tokens.hash(header.substring(7)), user);
         }
+        jdbc.update("DELETE FROM push_devices WHERE user_id=?",user);
     }
     @PostMapping("/owner-applications")
     public Map<String,Object> apply(@AuthenticationPrincipal UUID user, @Valid @RequestBody Application body) {
@@ -64,30 +69,35 @@ public class AccountController {
         return rows.get(0);
     }
     @GetMapping("/admin/owner-applications")
-    public List<Map<String,Object>> applications(@AuthenticationPrincipal UUID user) {
+    public List<Map<String,Object>> applications(@AuthenticationPrincipal UUID user,
+            @RequestParam(defaultValue="0") @Min(0) @Max(100000) int page) {
         access.admin(user);
         return jdbc.queryForList("""
                 SELECT a.id,a.user_id AS "userId",u.full_name AS "fullName",u.phone_number AS phone,
                   a.display_name AS "displayName",a.status,a.created_at AS "createdAt"
                 FROM owner_applications a JOIN users u ON u.id=a.user_id
-                WHERE a.status='PENDING' ORDER BY a.created_at LIMIT 100
-                """);
+                WHERE a.status='PENDING' AND u.deleted_at IS NULL ORDER BY a.created_at,a.id LIMIT 50 OFFSET ?
+                """,page*50);
     }
     @PostMapping("/admin/owner-applications/{id}/approve")
     @Transactional
     public void approve(@AuthenticationPrincipal UUID user, @PathVariable UUID id) {
         access.admin(user);
         List<Map<String,Object>> rows = jdbc.queryForList("""
-                SELECT user_id,display_name FROM owner_applications WHERE id=? AND status='PENDING' FOR UPDATE
+                SELECT a.user_id,a.display_name FROM owner_applications a JOIN users u ON u.id=a.user_id
+                WHERE a.id=? AND a.status='PENDING' AND u.deleted_at IS NULL FOR UPDATE OF u,a
                 """, id);
         if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Pending application not found");
         Map<String,Object> row=rows.get(0);
         jdbc.update("INSERT INTO owner_profiles(user_id,display_name) VALUES (?,?)",row.get("user_id"),row.get("display_name"));
         jdbc.update("UPDATE owner_applications SET status='APPROVED',updated_at=now() WHERE id=?",id);
+        jdbc.update("INSERT INTO admin_audit(admin_id,action,resource_id,note) VALUES (?,'OWNER_APPROVED',?,'Owner application approved')",user,id);
     }
     @PostMapping("/admin/owner-applications/{id}/reject")
+    @Transactional
     public void reject(@AuthenticationPrincipal UUID user, @PathVariable UUID id) {
         access.admin(user);
         Access.found(jdbc.update("UPDATE owner_applications SET status='REJECTED',updated_at=now() WHERE id=? AND status='PENDING'",id));
+        jdbc.update("INSERT INTO admin_audit(admin_id,action,resource_id,note) VALUES (?,'OWNER_REJECTED',?,'Owner application rejected')",user,id);
     }
 }

@@ -217,6 +217,7 @@ class CoreApiIntegrationTest {
             assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM bookings WHERE tenant_user_id=?",Integer.class,tenant));
         } finally {
             executor.shutdownNow();
+            jdbc.update("DELETE FROM notifications WHERE user_id IN (?,?)",ownerUser,tenant);
             jdbc.update("DELETE FROM bookings WHERE tenant_user_id=?",tenant);
             jdbc.update("DELETE FROM beds WHERE room_id=?",room);
             jdbc.update("DELETE FROM rooms WHERE id=?",room);
